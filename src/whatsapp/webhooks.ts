@@ -14,7 +14,7 @@ import type { WebhookEvent } from "../types";
  * WA-AKG ran four queries per event to find the webhooks; here they are cached
  * per number and the cache is dropped whenever a webhook changes.
  */
-interface ActiveHook {
+export interface ActiveHook {
     id: string;
     url: string;
     secret: string | null;
@@ -24,7 +24,7 @@ interface ActiveHook {
 const TTL_MS = 60_000;
 const cache = new Map<string, { hooks: ActiveHook[]; at: number }>();
 
-async function hooksFor(sessionId: string): Promise<ActiveHook[]> {
+export async function hooksFor(sessionId: string): Promise<ActiveHook[]> {
     const cached = cache.get(sessionId);
     if (cached && Date.now() - cached.at < TTL_MS) return cached.hooks;
     const rows = await connection("wa_webhooks")

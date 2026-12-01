@@ -10,7 +10,9 @@ import {
 } from "../src/helpers/messageParse";
 import { decryptText, encryptText } from "../src/helpers/crypto";
 import { checkUrl, isPrivateOrReservedIp } from "../src/helpers/safeFetch";
-import { canAutoReply, OPT_OUT_PATTERN, ruleMatches } from "../src/whatsapp/automations";
+import { canAutoReply, isGreetingRule, OPT_OUT_PATTERN, ruleMatches } from "../src/whatsapp/automations";
+import { fetchLatestBaileysVersion, fetchLatestWaWebVersion } from "../src/whatsapp/baileys";
+import { resetWaVersionCache, waVersion } from "../src/whatsapp/connection";
 import { throttle } from "../src/whatsapp/throttle";
 import type { WaSessionSettings } from "../src/types";
 
@@ -268,6 +270,16 @@ describe("automations", () => {
         expect(ruleMatches(rule("CONTAINS", "loan", "PRIVATE"), "loan", true)).toBe(false);
         expect(ruleMatches(rule("CONTAINS", "loan", "GROUP"), "loan", true)).toBe(true);
     });
+
+    it("identifies greeting rules that should not repeat on existing chats", () => {
+        const welcome = "Welcome to Finkuby! What loan are you looking for?";
+        expect(isGreetingRule({ keyword: "hi", response: "hello" }, welcome)).toBe(true);
+        expect(isGreetingRule({ keyword: "hello", response: "anything" }, welcome)).toBe(true);
+        expect(isGreetingRule({ keyword: "^\\s*(?:hi|hii|hello|hey|hlo)\\W*$", response: welcome }, welcome)).toBe(true);
+        expect(isGreetingRule({ keyword: "any", response: welcome }, welcome)).toBe(true);
+        expect(isGreetingRule({ keyword: "1", response: "Personal Loan details" }, welcome)).toBe(false);
+        expect(isGreetingRule({ keyword: "loan", response: "We will contact you" }, welcome)).toBe(false);
+    });
 });
 
 describe("send throttle", () => {
@@ -290,5 +302,28 @@ describe("send throttle", () => {
             )
         );
         expect(Date.now() - started).toBeLessThan(200);
+    });
+});
+
+describe("WhatsApp Web version lookup", () => {
+    beforeEach(() => {
+        resetWaVersionCache();
+        jest.clearAllMocks();
+    });
+
+    it("prefers live WhatsApp Web version and falls back to Baileys version on failure", async () => {
+        (fetchLatestWaWebVersion as jest.Mock).mockResolvedValueOnce({ version: [2, 3000, 1056643362] });
+        expect(await waVersion()).toEqual([2, 3000, 1056643362]);
+        expect(fetchLatestBaileysVersion).not.toHaveBeenCalled();
+
+        // Cached on repeat calls until reset
+        expect(await waVersion()).toEqual([2, 3000, 1056643362]);
+        expect(fetchLatestWaWebVersion).toHaveBeenCalledTimes(1);
+
+        // Falls back if live WA Web fetch fails after cache reset
+        resetWaVersionCache();
+        (fetchLatestWaWebVersion as jest.Mock).mockRejectedValueOnce(new Error("network"));
+        (fetchLatestBaileysVersion as jest.Mock).mockResolvedValueOnce({ version: [2, 3000, 1043857760] });
+        expect(await waVersion()).toEqual([2, 3000, 1043857760]);
     });
 });
