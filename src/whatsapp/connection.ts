@@ -8,6 +8,7 @@ import {
     Browsers,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     makeWASocket,
 } from "./baileys";
@@ -18,11 +19,24 @@ import { setLiveSocket } from "./registry";
 import { getSettings, setSessionStatus } from "./sessions";
 import { dispatch } from "./webhooks";
 
-// The WhatsApp Web version, asked once per 6 hours (WA-AKG asked on every
-// connect). Baileys' built-in version is used if the lookup fails.
+// The WhatsApp Web version, asked once per 6 hours. Fetches the live WhatsApp Web revision
+// first (prevents 405 Connection Failure from stale Baileys static versions), falling back
+// to Baileys' built-in lookup if web.whatsapp.com cannot be reached.
 let versionCache: { at: number; version?: [number, number, number] } | null = null;
-async function waVersion() {
+export const resetWaVersionCache = () => {
+    versionCache = null;
+};
+export async function waVersion() {
     if (versionCache && Date.now() - versionCache.at < 6 * 3600_000) return versionCache.version;
+    try {
+        const { version } = await fetchLatestWaWebVersion();
+        if (version?.length === 3) {
+            versionCache = { at: Date.now(), version };
+            return version;
+        }
+    } catch {
+        /* fallback to Baileys version lookup */
+    }
     try {
         const { version } = await fetchLatestBaileysVersion();
         versionCache = { at: Date.now(), version };
@@ -168,6 +182,9 @@ export class SessionConnection {
                 await this.setStatus("STOPPED");
                 logger.warn(`[connection] ${this.session.session_key}: QR not scanned, stopped`);
                 return;
+            }
+            if (code === 405) {
+                resetWaVersionCache();
             }
 
             const delay =

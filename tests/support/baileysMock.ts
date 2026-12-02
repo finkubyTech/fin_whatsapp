@@ -37,4 +37,5 @@ export const DisconnectReason = {
 export const makeWASocket = jest.fn();
 export const makeCacheableSignalKeyStore = jest.fn((keys: unknown) => keys);
 export const fetchLatestBaileysVersion = jest.fn(async () => ({ version: [2, 3000, 1] }));
+export const fetchLatestWaWebVersion = jest.fn(async () => ({ version: [2, 3000, 2] }));
 export const downloadMediaMessage = jest.fn(async () => Buffer.from("downloaded"));
