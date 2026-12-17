@@ -1,14 +1,15 @@
 import type { WAMessage, WASocket } from "@whiskeysockets/baileys";
+import { config } from "../../config/options";
 import connection from "../utils/dbUtil";
 import { logger } from "../utils/logger";
 import { isGroupJid, maskJid } from "../helpers/jid";
-import { safeFetchBuffer } from "../helpers/safeFetch";
+import { safeFetchBuffer, safePostJson } from "../helpers/safeFetch";
 import type { ParsedContent } from "../helpers/messageParse";
 import type { MediaKind, WaSessionSettings } from "../types";
 import { getSettings } from "./sessions";
 import { isOptedOut, recordOptOut } from "./optOuts";
 import { send } from "./sender";
-import { dispatch } from "./webhooks";
+import { dispatch, hooksFor, signatureOf } from "./webhooks";
 
 /**
  * What happens to a new incoming message after it is stored:
@@ -128,6 +129,13 @@ async function sendRule(
     if (rule.response) await send(session, jid, { kind: "text", text: rule.response }, { quoted });
 }
 
+export const isGreetingRule = (
+    r: { keyword: string; response?: string | null; media_url?: string | null },
+    welcomeMessage?: string | null
+) =>
+    (!r.media_url && welcomeMessage && r.response?.trim() === welcomeMessage.trim()) ||
+    /^\s*(?:hi|hii|hello|hey|hlo)\W*$/i.test(r.keyword);
+
 export interface IncomingContext {
     session: { id: string; session_key: string };
     sock: WASocket;
@@ -136,6 +144,76 @@ export interface IncomingContext {
     senderJid: string;
     content: ParsedContent;
     chatIsNew: boolean;
+}
+
+export interface CustomerAutoReplyPolicy {
+    skipAutoReply: boolean;
+    onceOnly: boolean;
+}
+
+/**
+ * Pre-reply check: when CUSTOMER_FLOW_CHECK is not false, calls the inbox classification webhook
+ * to learn whether generic auto-replies are restricted to once per user (and should skip known contacts).
+ */
+export async function customerAutoReplyPolicy(
+    sessionId: string,
+    chatJid: string,
+    senderJid: string,
+    text: string
+): Promise<CustomerAutoReplyPolicy> {
+    if (process.env.CUSTOMER_FLOW_CHECK === "false") {
+        return { skipAutoReply: false, onceOnly: false };
+    }
+    try {
+        const hooks = await hooksFor(sessionId);
+        const inboxHook = hooks.find((h) => h.url.includes("/api/inbox/webhook")) || hooks[0];
+        if (!inboxHook) return { skipAutoReply: false, onceOnly: true };
+        const classifyUrl = inboxHook.url.replace(/\/webhook\/whatsapp\/?$/, "/webhook/wa-akg/classify");
+        const body = JSON.stringify({ jid: senderJid || chatJid, text });
+        const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "user-agent": "fin_whatsapp/1.0",
+        };
+        if (inboxHook.secret) {
+            headers["x-webhook-signature"] = signatureOf(inboxHook.secret, body);
+        }
+        const res = await safePostJson(classifyUrl, body, headers, {
+            trustedHosts: config.whatsapp.webhookAllowedHosts,
+        });
+        if (res.status === 200 && res.body) {
+            const json = JSON.parse(res.body);
+            const data = json?.data;
+            const onceOnly =
+                data?.auto_reply_once_only !== undefined
+                    ? data.auto_reply_once_only === true
+                    : data?.autoReplyOnceOnly !== undefined
+                      ? data.autoReplyOnceOnly === true
+                      : true;
+            if (!onceOnly) {
+                return { skipAutoReply: false, onceOnly: false };
+            }
+            const skipAutoReply =
+                data?.should_skip_auto_reply === true ||
+                data?.shouldSkipAutoReply === true ||
+                data?.in_our_data === true ||
+                data?.inOurData === true ||
+                data?.customer_type === "existing_customer" ||
+                data?.customer_type === "unverified";
+            return { skipAutoReply, onceOnly: true };
+        }
+    } catch (err: any) {
+        logger.warn(`[automations] customer flow check failed: ${err?.message}`);
+    }
+    return { skipAutoReply: false, onceOnly: true };
+}
+
+export async function shouldSkipAutoReplyForCustomer(
+    sessionId: string,
+    chatJid: string,
+    senderJid: string,
+    text: string
+): Promise<boolean> {
+    return (await customerAutoReplyPolicy(sessionId, chatJid, senderJid, text)).skipAutoReply;
 }
 
 export async function onIncoming(ctx: IncomingContext): Promise<void> {
@@ -172,16 +250,26 @@ export async function onIncoming(ctx: IncomingContext): Promise<void> {
     }
     if (!isGroup && (await isOptedOut(session.id, chatJid))) return;
 
+    const policy = isGroup
+        ? { skipAutoReply: false, onceOnly: false }
+        : await customerAutoReplyPolicy(session.id, chatJid, ctx.senderJid, text);
+    const skipAutoReply = policy.skipAutoReply;
+    const canSendRule = !skipAutoReply && (isGroup || !policy.onceOnly || ctx.chatIsNew);
+
     const rule =
-        text && canAutoReply(settings, ctx.senderJid)
+        canSendRule && text && canAutoReply(settings, ctx.senderJid)
             ? await findRule(session.id, text, isGroup)
             : null;
 
-    if (!isGroup && ctx.chatIsNew && settings.welcome_message?.trim()) {
+    // When onceOnly is on, greeting rules never repeat after the first message; when off, all users get auto-replies anytime.
+    const allowRule =
+        !!rule && (!policy.onceOnly || ctx.chatIsNew || !isGreetingRule(rule, settings.welcome_message));
+
+    if (!isGroup && ctx.chatIsNew && settings.welcome_message?.trim() && !skipAutoReply) {
         const sameAsRule =
             rule && !rule.media_url && rule.response?.trim() === settings.welcome_message.trim();
         if (!sameAsRule)
             await send(session, chatJid, { kind: "text", text: settings.welcome_message });
     }
-    if (rule) await sendRule(session, chatJid, rule, ctx.message);
+    if (allowRule) await sendRule(session, chatJid, rule!, ctx.message);
 }
